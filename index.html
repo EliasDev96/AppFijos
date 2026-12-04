@@ -337,7 +337,7 @@ input[inputmode=numeric]{font-family:'IBM Plex Mono',monospace;letter-spacing:.3
    CONFIGURACIÓN
    ===================================================================== */
 var API = 'https://script.google.com/macros/s/AKfycbwBnBRYTGMzOkuBpWPd2FraEZZSvH_KGRz-pJ5AjX9ai7rQSURjwhFWqgngZpGB3nl4oA/exec';
-var VERSION_APP = '1.9.1';
+var VERSION_APP = '1.9.5';
 
 /* Red de seguridad de la cola: un registro que el servidor rechaza una y otra
    vez por un error que no sabe clasificar se manda a revisión del supervisor
@@ -368,12 +368,22 @@ function abrirBD(){
   });
 }
 
+/* 1.9.5: un guardado que el teléfono cancela (memoria llena, por ejemplo)
+   avisa en vez de quedar esperando para siempre. Antes solo se escuchaba el
+   error, y la cancelación no llegaba nunca: "Guardando…" o "Sincronizando…"
+   quedaban colgados hasta cerrar la app. */
+function errorAlmacen(err){
+  var n = String((err && (err.name || err.message)) || '');
+  if(/quota/i.test(n)) return errorDe('MEMORIA', n);
+  return errorDe('ALMACEN', n || 'cancelado');
+}
 function guardar(almacen, obj){
   return new Promise(function(ok, mal){
     var t = BD.transaction(almacen, 'readwrite');
     t.objectStore(almacen).put(obj);
     t.oncomplete = function(){ ok(obj); };
-    t.onerror = function(){ mal(t.error); };
+    t.onerror = function(){ mal(errorAlmacen(t.error)); };
+    t.onabort = function(){ mal(errorAlmacen(t.error)); };
   });
 }
 function leer(almacen, id){
@@ -395,12 +405,14 @@ function borrar(almacen, id){
     var t = BD.transaction(almacen, 'readwrite');
     t.objectStore(almacen).delete(id);
     t.oncomplete = ok;
+    t.onerror = t.onabort = function(){ ok(); };    // 1.9.5: nunca queda esperando
   });
 }
 function vaciarTodo(){
   return Promise.all(ALMACENES.map(function(n){
     return new Promise(function(ok){
       var t = BD.transaction(n,'readwrite'); t.objectStore(n).clear(); t.oncomplete = ok;
+      t.onerror = t.onabort = function(){ ok(); };    // 1.9.5
     });
   }));
 }
@@ -443,6 +455,12 @@ function explicacion(tipo, x){
                    'No se perdió nada: se reintenta solo en unos minutos.'],
     SESION:       ['Tu sesión venció (alguien entró con tu código en otro teléfono, o te cambiaron el PIN).',
                    'Ingresá tu PIN en el inicio de la app (arriba de todo). No hace falta cerrar sesión y no se borra nada de lo que cargaste.'],
+    MEMORIA:      ['El teléfono no tiene espacio para guardar.',
+                   'Liberá memoria (fotos y videos de WhatsApp, apps que no uses) y volvé a abrir la app. Lo que ya estaba guardado no se pierde.'],
+    ALMACEN:      ['El teléfono no pudo guardar en la app.',
+                   'Cerrá la app del todo y volvé a abrirla. Si se repite, revisá que el teléfono tenga espacio libre.'],
+    LENTO:        ['La sincronización pasó de ' + (x.min || 3) + ' minutos y se cortó.',
+                   'Lo cargado queda guardado en el teléfono y se vuelve a intentar solo en unos minutos. Mientras tanto podés seguir trabajando.'],
     RECHAZO:      [x.mensaje || 'El servidor no aceptó el pedido.',
                    'Si no sabés por qué, avisale a tu supervisor con una captura de esta pantalla.']
   };
@@ -544,7 +562,7 @@ function tipoDeRed(){
    la próxima vez que haya conexión: así se ve desde la planilla qué le pasa a
    cada teléfono, aunque en el momento no haya llegado nada. Las que el
    servidor sí recibió (sesión vencida, candado) ya quedan allá solas. */
-var TIPOS_A_REPORTAR = ['CORTE', 'BLOQUEO', 'SIN_INTERNET', 'TARDO', 'SERVIDOR'];
+var TIPOS_A_REPORTAR = ['CORTE', 'BLOQUEO', 'SIN_INTERNET', 'TARDO', 'SERVIDOR', 'LENTO', 'MEMORIA', 'ALMACEN'];
 var MAX_FALLAS = 20;
 function anotarFalla(accion, e, ms){
   if(!e || TIPOS_A_REPORTAR.indexOf(e.tipo) === -1) return Promise.resolve();
@@ -821,6 +839,12 @@ function armarPartes(p){
   return partes;
 }
 
+/* 1.9.5: qué decir si no se pudo guardar en el teléfono */
+function textoNoGuardado(e){
+  if(e && (e.tipo === 'MEMORIA' || e.tipo === 'ALMACEN')){ var x = explicacion(e.tipo); return x.titulo + ' ' + x.queHacer; }
+  return 'No se pudo guardar en el teléfono: ' + ((e && e.message) || 'error desconocido');
+}
+
 function esperar(ms){ return new Promise(function(ok){ setTimeout(ok, ms); }); }
 
 /* Manda una parte. Si el servidor estaba ocupado, espera unos segundos y
@@ -871,18 +895,28 @@ function subirPendientes(){
    el trabajo se baja AUNQUE el envío falle: antes, si no se podía enviar, el
    técnico se quedaba sin tareas (todo en cero) hasta que se arreglara. */
 var SINCRONIZANDO = null;
+/* 1.9.5: una sincronización nunca muestra "Sincronizando…" más de LIMITE_SYNC_MS.
+   Pasado ese tiempo la app corta (avisa y deja usar todo), y lo que estaba en
+   camino termina solo por detrás (EN_FONDO): si llega, se anota igual. Mientras
+   eso no termine no se arranca otra, para no mandar lo mismo dos veces. */
+var LIMITE_SYNC_MS = 180000;
+var EN_FONDO = null;
 function sincronizar(avisarFin){
   if(!ESTADO.token) return Promise.resolve();
   if(SINCRONIZANDO){
     // ya hay una en curso (por ejemplo, la que sale sola al guardar): se espera esa
     return SINCRONIZANDO.then(function(){ if(avisarFin) avisarResultadoSync(0); });
   }
+  if(EN_FONDO){
+    if(avisarFin) avisar('Todavía se está terminando la sincronización anterior. Probá en un rato.', true);
+    return Promise.resolve();
+  }
   if(!hayInternet()){ if(avisarFin) avisar('Sin señal. Se envía solo cuando vuelva.', true);
                       return contarCola(); }
 
   var subida = null;
   var t0 = 0;
-  SINCRONIZANDO = subirPendientes().then(function(r){
+  var proceso = subirPendientes().then(function(r){
     subida = r;
     t0 = Date.now();
     return llamar('trabajoDelDia', {fecha: hoyTexto()}, ESPERA_DESCARGA_MS);
@@ -900,10 +934,26 @@ function sincronizar(avisarFin){
       ESTADO.errorSync = f;
       return Promise.all([ponerClave('errorSync', f), anotarFalla('trabajoDelDia', e2, Date.now() - t0)]);
     });
-  }).then(contarCola).then(function(){
+  }).then(contarCola);
+
+  var termino = false;
+  var tope = new Promise(function(ok){ setTimeout(function(){ ok('TOPE'); }, LIMITE_SYNC_MS); });
+  var esta = Promise.race([proceso.then(function(){ termino = true; return 'OK'; }), tope]).then(function(r){
+    if(r !== 'TOPE' || termino) return;
+    // se cortó por tiempo: lo que sigue en camino termina por detrás
+    var e = errorDe('LENTO', 'La sincronización pasó de ' + Math.round(LIMITE_SYNC_MS / 60000) + ' minutos', {min: Math.round(LIMITE_SYNC_MS / 60000)});
+    ESTADO.errorSync = fichaDeFalla('DESCARGA', e, false);
+    EN_FONDO = proceso.then(null, function(){}).then(function(){
+      EN_FONDO = null;
+      if(!SINCRONIZANDO){ if(enInicio()) verInicio(); pintarSyncInicio(); }
+    });
+    return Promise.all([ponerClave('errorSync', ESTADO.errorSync), anotarFalla('sincronizar', e, LIMITE_SYNC_MS)])
+      .then(null, function(){}).then(contarCola);
+  });
+  SINCRONIZANDO = esta.then(function(){
     SINCRONIZANDO = null;
     if(enInicio()) verInicio();          // 1.9: habilita los botones y muestra lo nuevo
-    if(subida && subida.revisados) avisarRevision(subida.revisados);
+    if(subida && subida.revisados && termino) avisarRevision(subida.revisados);
     else if(avisarFin) avisarResultadoSync(0);
     pintarSyncInicio();
   }, function(e){
@@ -1488,7 +1538,7 @@ function guardarTarea(ACTUAL, r, obs, btn){
     despuesDeGuardar(hayInternet() ? 'Tarea registrada' : 'Guardada. Se envía cuando haya señal.');
   }).catch(function(e){
     terminarGuardado(btn);
-    avisar('No se pudo guardar en el teléfono: ' + e.message, true);
+    avisar(textoNoGuardado(e), true);
   });
 }
 
@@ -1602,7 +1652,7 @@ function guardarEvaluacion(btn){
     despuesDeGuardar(claves.length === 1 ? '1 evaluación guardada' : claves.length + ' evaluaciones guardadas');
   }).catch(function(e){
     terminarGuardado(btn);
-    avisar('No se pudo guardar en el teléfono: ' + e.message, true);
+    avisar(textoNoGuardado(e), true);
   });
 }
 
@@ -1648,7 +1698,7 @@ function guardarExtra(btn){
     });
   }).catch(function(e){
     terminarGuardado(btn);
-    avisar('No se pudo guardar en el teléfono: ' + e.message, true);
+    avisar(textoNoGuardado(e), true);
   });
 }
 
@@ -1868,7 +1918,8 @@ function pintarErrorCuenta(){
     box.innerHTML = '<b>La última sincronización falló</b>' + esc(cuando + ' · ' + (e.mensaje || ''));
     return;
   }
-  var tit = e.etapa === 'ENVIO'
+  var tit = e.tipo === 'LENTO' ? 'La sincronización tardó demasiado'            // 1.9.5
+    : e.etapa === 'ENVIO'
     ? 'Se bajaron tus tareas, pero no se pudo enviar lo que cargaste'
     : (e.envioFallo ? 'No se pudo enviar ni bajar las tareas' : 'No se pudieron bajar las tareas');
   box.innerHTML = '<b>' + esc(tit) + '</b>' +
