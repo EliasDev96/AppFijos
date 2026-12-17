@@ -251,7 +251,12 @@ input[inputmode=numeric]{font-family:'IBM Plex Mono',monospace;letter-spacing:.3
     una reparación de urgencia.</p>
   <div class="campo">
     <label for="exLocal">Local</label>
-    <select id="exLocal"></select>
+    <select id="exLocal" onchange="cambioLocalExtra()"></select>
+  </div>
+  <div class="campo" id="exExpBox" style="display:none">
+    <label for="exExpBusca">Local Express</label>
+    <input id="exExpBusca" placeholder="Escribí parte del nombre" oninput="filtrarExpress()" autocomplete="off">
+    <select id="exExp" size="6" style="margin-top:6px"></select>
   </div>
   <div class="campo">
     <label for="exRubro">Rubro</label>
@@ -337,7 +342,7 @@ input[inputmode=numeric]{font-family:'IBM Plex Mono',monospace;letter-spacing:.3
    CONFIGURACIÓN
    ===================================================================== */
 var API = 'https://script.google.com/macros/s/AKfycbwBnBRYTGMzOkuBpWPd2FraEZZSvH_KGRz-pJ5AjX9ai7rQSURjwhFWqgngZpGB3nl4oA/exec';
-var VERSION_APP = '1.9.5';
+var VERSION_APP = '1.9.6';
 
 /* Red de seguridad de la cola: un registro que el servidor rechaza una y otra
    vez por un error que no sabe clasificar se manda a revisión del supervisor
@@ -1663,14 +1668,41 @@ function verExtra(){
   ir('pExtra', 'Trabajo extraordinario');
   var op = '';
   bloques().forEach(function(b){
-    op += '<option value="'+esc(b.idLocal)+'">'+esc(b.codigo)+' — '+esc(b.local)+'</option>';
+    op += '<option value="'+esc(b.idLocal)+'">'+(b.codigo ? esc(b.codigo)+' — ' : '')+esc(b.local)+'</option>';
   });
+  // 1.9.6: los locales Express no tienen técnico fijo: cualquiera les puede cargar un correctivo
+  if(localesExpress().length) op += '<option value="__EXP__">Otro local (Express)…</option>';
   $('exLocal').innerHTML = op;
+  $('exExpBusca').value = '';
+  cambioLocalExtra();
+}
+
+function localesExpress(){ return (ESTADO.hoy && ESTADO.hoy.express) ? ESTADO.hoy.express : []; }
+
+function cambioLocalExtra(){
+  var otro = $('exLocal').value === '__EXP__';
+  $('exExpBox').style.display = otro ? 'block' : 'none';
+  if(otro) filtrarExpress();
+}
+
+function filtrarExpress(){
+  var t = textoNormal($('exExpBusca').value), elegido = $('exExp').value, op = '';
+  localesExpress().forEach(function(l){
+    if(t && textoNormal(l.nombre).indexOf(t) === -1) return;
+    op += '<option value="'+esc(l.id)+'"'+(l.id === elegido ? ' selected' : '')+'>'+esc(l.nombre)+'</option>';
+  });
+  $('exExp').innerHTML = op || '<option value="" disabled>Ningún local con ese nombre</option>';
 }
 
 function guardarExtra(btn){
   var local = $('exLocal').value, rubro = $('exRubro').value, t = $('exTitulo').value.trim();
+  var nombreLocal = (bloques().filter(function(b){ return b.idLocal === local; })[0] || {}).local || '';
   if(!local){ avisar('No tenés locales asignados. Sincronizá o consultá con tu supervisor.', true); return; }
+  if(local === '__EXP__'){
+    local = $('exExp').value;
+    if(!local){ avisar('Elegí el local Express', true); $('exExpBusca').focus(); return; }
+    nombreLocal = (localesExpress().filter(function(l){ return l.id === local; })[0] || {}).nombre || '';
+  }
   if(!rubro){ avisar('Elegí el rubro del trabajo', true); $('exRubro').focus(); return; }
   if(!t){ avisar('Contá qué pasó', true); return; }
   if(!empezarGuardado(btn)) return;
@@ -1690,7 +1722,7 @@ function guardarExtra(btn){
       fin: new Date().toISOString(), estado:'COMPLETADA', resultado:'OK',
       titulo: t, descripcionTrabajo: $('exDesc').value.trim(),
       versionApp: VERSION_APP, _sync: 0,
-      _localNombre: (bloques().filter(function(b){ return b.idLocal === local; })[0] || {}).local || ''
+      _localNombre: nombreLocal
     }).then(function(){
       $('exTitulo').value = ''; $('exDesc').value = ''; $('exEquipo').value = ''; $('exRubro').value = '';
       terminarGuardado(btn);
